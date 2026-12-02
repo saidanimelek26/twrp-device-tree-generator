@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BOOTIMG.TWRP - Android Boot &amp; Vendor Boot Device Tree Generator</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <div class="top-spectrum-bar" aria-hidden="true"></div>
+
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand-cluster">
+        <h1 class="brand-title">BOOTIMG<span class="brand-accent">.TWRP</span></h1>
+        <span class="version-tag">SPEC v0-v4</span>
+        <span class="brand-divider" aria-hidden="true"></span>
+        <span class="brand-subtitle">ANDROID BOOT / RECOVERY / VENDOR_BOOT TREE GENERATOR</span>
+      </div>
+      <div class="header-controls">
+        <span class="runtime-pill">CLIENT-SIDE ARRAYBUFFER</span>
+        <button type="button" id="sampleToggleBtn" class="btn btn-outline-cobalt" aria-expanded="false" aria-controls="sampleDrawer">
+          SAMPLE INSPECTOR
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <section id="sampleDrawer" class="sample-drawer" hidden>
+    <div class="container">
+      <div class="drawer-header">
+        <div>
+          <span class="micro-label">SYNTHETIC BINARY FIXTURES</span>
+          <h2 class="drawer-title">Inspect Reference Boot Headers Across Android Generations</h2>
+        </div>
+        <button type="button" id="sampleCloseBtn" class="btn btn-ghost">CLOSE</button>
+      </div>
+      <div class="sample-grid">
+        <button type="button" class="sample-card sample-card-legacy" data-sample="legacy_v0">
+          <div class="sample-card-top">
+            <span class="badge badge-coral">LEGACY v0</span>
+            <span class="mono-meta">ANDROID! / 4096 B</span>
+          </div>
+          <div class="sample-name">recovery_beryllium_v0.img</div>
+          <div class="sample-desc">Android 8.1 Oreo, Non-SAR standalone recovery, Qualcomm SDM845, GZIP ARM64 Image.gz-dtb with appended FDT.</div>
+        </button>
+
+        <button type="button" class="sample-card sample-card-sar" data-sample="legacy_v1">
+          <div class="sample-card-top">
+            <span class="badge badge-amber">LEGACY v1 SAR</span>
+            <span class="mono-meta">ANDROID! / 2048 B</span>
+          </div>
+          <div class="sample-name">recovery_begonia_v1.img</div>
+          <div class="sample-desc">Android 9.0 Pie, Legacy System-as-Root, MediaTek MT6785, embedded recovery_dtbo payload.</div>
+        </button>
+
+        <button type="button" class="sample-card sample-card-dynamic" data-sample="modern_v2">
+          <div class="sample-card-top">
+            <span class="badge badge-cobalt">MODERN v2</span>
+            <span class="mono-meta">ANDROID! / 4096 B</span>
+          </div>
+          <div class="sample-name">recovery_alioth_v2.img</div>
+          <div class="sample-desc">Android 11, Dynamic Partitions (super), Qualcomm SM8250, dedicated DTB section, AVB v2 footer.</div>
+        </button>
+
+        <button type="button" class="sample-card sample-card-gki" data-sample="modern_v4_vendor">
+          <div class="sample-card-top">
+            <span class="badge badge-emerald">MODERN v4 GKI</span>
+            <span class="mono-meta">VNDRBOOT / 4096 B</span>
+          </div>
+          <div class="sample-name">vendor_boot_cheetah_v4.img</div>
+          <div class="sample-desc">Android 14 GKI 2.0, A/B split vendor_ramdisk_table (PLATFORM, RECOVERY, DLKM), bootconfig, Tensor GS201 DTB.</div>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <main class="container main-content">
+    <section class="panel ingestion-panel">
+      <div class="panel-header-row">
+        <div>
+          <span class="micro-label">01 / BINARY INGESTION</span>
+          <h2 class="panel-title">Target Image Buffer</h2>
+        </div>
+        <span class="mono-meta">SUPPORTED: ANDROID! v0-v4 | VNDRBOOT v3-v4</span>
+      </div>
+
+      <div id="dropzone" class="dropzone" aria-label="Android boot image dropzone">
+        <input type="file" id="fileInput" accept=".img,.bin,application/octet-stream" hidden>
+        <input type="file" id="companionInput" accept=".img,.bin,application/octet-stream" hidden>
+
+        <div id="dropEmptyState" class="drop-empty">
+          <div class="drop-spec-row">
+            <span class="spec-chip">boot.img</span>
+            <span class="spec-chip">recovery.img</span>
+            <span class="spec-chip">vendor_boot.img</span>
+          </div>
+          <p class="drop-headline">DROP BINARY IMAGE HERE OR SELECT FROM DISK</p>
+          <p class="drop-subline">Zero upload. Raw header parsing, SHA-256 hashing, DTB scanning, and CPIO unpacking run locally in browser memory.</p>
+          <div class="drop-actions">
+            <button type="button" id="browseBtn" class="btn btn-primary">SELECT IMAGE FILE</button>
+            <button type="button" id="openSamplesInlineBtn" class="btn btn-secondary">LOAD REFERENCE FIXTURE</button>
+          </div>
+        </div>
+
+        <div id="dropLoadedState" class="drop-loaded" hidden>
+          <div class="loaded-primary-row">
+            <div class="loaded-file-meta">
+              <div class="loaded-badges">
+                <span id="metaMagicBadge" class="badge badge-cobalt">ANDROID! v0</span>
+                <span id="metaRoleBadge" class="badge badge-ink">RECOVERY</span>
+                <span id="metaAvbBadge" class="badge badge-emerald" hidden>AVB v2</span>
+              </div>
+              <div id="metaFileName" class="loaded-filename">recovery.img</div>
+            </div>
+            <div class="loaded-actions">
+              <button type="button" id="companionBtn" class="btn btn-outline-emerald" hidden>PAIR COMPANION IMAGE</button>
+              <button type="button" id="replaceBtn" class="btn btn-secondary">REPLACE BINARY</button>
+            </div>
+          </div>
+
+          <div class="telemetry-strip">
+            <div class="telemetry-cell">
+              <span class="cell-label">IMAGE SIZE</span>
+              <span id="metaFileSize" class="cell-value mono">0 B</span>
+            </div>
+            <div class="telemetry-cell">
+              <span class="cell-label">PAGE SIZE</span>
+              <span id="metaPageSize" class="cell-value mono">4096 B</span>
+            </div>
+            <div class="telemetry-cell">
+              <span class="cell-label">HEADER SIZE</span>
+              <span id="metaHeaderSize" class="cell-value mono">0 B</span>
+            </div>
+            <div class="telemetry-cell telemetry-cell-wide">
+              <span class="cell-label">SHA-256 DIGEST</span>
+              <div class="hash-row">
+                <span id="metaSha256" class="cell-value mono hash-text">-</span>
+                <button type="button" id="copyHashBtn" class="btn-inline">COPY</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="errorBanner" class="error-banner" hidden>
+        <span class="error-tag">PARSE ERROR</span>
+        <span id="errorMessage" class="error-text"></span>
+      </div>
+    </section>
+
+    <div id="workspaceSections" hidden>
+      <section id="eraBanner" class="era-banner era-modern">
+        <div class="era-main">
+          <div class="era-top-line">
+            <span class="micro-label">02 / ANDROID GENERATION CLASSIFICATION</span>
+            <span id="eraBadge" class="badge badge-emerald">MODERN GKI / VENDOR_BOOT</span>
+          </div>
+          <div class="era-headline-row">
+            <h2 id="eraRangeText" class="era-headline">Android 14 (GKI 2.0)</h2>
+            <div class="era-pills">
+              <span id="eraBranchPill" class="spec-chip">BRANCH: twrp-12.1</span>
+              <span id="eraSlotPill" class="spec-chip">SLOTS: A/B</span>
+              <span id="eraPartitionPill" class="spec-chip">PARTITIONS: DYNAMIC SUPER</span>
+            </div>
+          </div>
+        </div>
+        <div id="eraSignalsGrid" class="era-signals"></div>
+      </section>
+
+      <section class="matrix-grid">
+        <article class="panel">
+          <div class="panel-header-row">
+            <div>
+              <span class="micro-label">03 / BINARY HEADER</span>
+              <h2 class="panel-title">Parsed Struct &amp; OS Bit-Fields</h2>
+            </div>
+            <span id="headerSpecTag" class="mono-meta">boot_img_hdr_v0</span>
+          </div>
+          <div id="headerFieldsTable" class="kv-table"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-header-row">
+            <div>
+              <span class="micro-label">04 / ADDRESS MAP</span>
+              <h2 class="panel-title">Memory Base &amp; Offsets</h2>
+            </div>
+            <span id="baseAddrTag" class="mono-meta">BASE 0x00000000</span>
+          </div>
+          <div id="offsetMatrixTable" class="kv-table"></div>
+          <div class="layout-bar-wrap">
+            <div class="layout-bar-head">
+              <span class="micro-label">BINARY PAYLOAD LAYOUT</span>
+              <span id="layoutSummaryMeta" class="mono-meta"></span>
+            </div>
+            <div id="payloadBar" class="payload-bar"></div>
+            <div id="payloadLegend" class="payload-legend"></div>
+          </div>
+        </article>
+      </section>
+
+      <section class="panel telemetry-panel">
+        <div class="panel-header-row">
+          <div>
+            <span class="micro-label">05 / PAYLOAD &amp; HARDWARE INSPECTION</span>
+            <h2 class="panel-title">Kernel, DTB (0xD00DFEED), Ramdisk &amp; Cmdline</h2>
+          </div>
+          <span id="dtbCountTag" class="mono-meta">0 DTB BLOBS</span>
+        </div>
+
+        <div class="hw-summary-grid">
+          <div class="hw-card">
+            <span class="cell-label">TARGET ARCHITECTURE</span>
+            <div id="hwArch" class="hw-value mono">arm64-v8a</div>
+            <div id="hwArchSource" class="hw-sub">-</div>
+          </div>
+          <div class="hw-card">
+            <span class="cell-label">SOC PLATFORM</span>
+            <div id="hwSoc" class="hw-value mono">generic</div>
+            <div id="hwSocVendor" class="hw-sub">-</div>
+          </div>
+          <div class="hw-card">
+            <span class="cell-label">KERNEL COMPRESSION</span>
+            <div id="hwKernelCodec" class="hw-value mono">NONE</div>
+            <div id="hwKernelImage" class="hw-sub">-</div>
+          </div>
+          <div class="hw-card">
+            <span class="cell-label">RAMDISK ARCHIVE</span>
+            <div id="hwRamdiskCodec" class="hw-value mono">NONE</div>
+            <div id="hwRamdiskEntries" class="hw-sub">0 CPIO entries</div>
+          </div>
+        </div>
+
+        <div id="kernelBannerBlock" class="detail-strip" hidden>
+          <span class="cell-label">KERNEL VERSION BANNER</span>
+          <code id="kernelBannerValue" class="mono detail-code"></code>
+        </div>
+
+        <div id="cmdlineBlock" class="detail-strip">
+          <span class="cell-label" id="cmdlineLabel">KERNEL CMDLINE</span>
+          <code id="cmdlineValue" class="mono detail-code"></code>
+        </div>
+
+        <div id="bootconfigBlock" class="detail-strip" hidden>
+          <span class="cell-label">VENDOR BOOTCONFIG (v4)</span>
+          <pre id="bootconfigValue" class="mono detail-pre"></pre>
+        </div>
+
+        <div id="dtbListBlock" class="subtable-block" hidden>
+          <div class="subtable-head">
+            <span class="micro-label">EXTRACTED DTB NODES (MAGIC 0xD00DFEED)</span>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>INDEX</th>
+                  <th>OFFSET</th>
+                  <th>SIZE</th>
+                  <th>FDT VER</th>
+                  <th>MODEL</th>
+                  <th>COMPATIBLE STRINGS</th>
+                </tr>
+              </thead>
+              <tbody id="dtbTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="vendorTableBlock" class="subtable-block" hidden>
+          <div class="subtable-head">
+            <span class="micro-label">VENDOR RAMDISK TABLE (HEADER v4)</span>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>IDX</th>
+                  <th>TYPE</th>
+                  <th>NAME</th>
+                  <th>OFFSET</th>
+                  <th>SIZE</th>
+                  <th>CODEC</th>
+                  <th>CPIO ENTRIES</th>
+                  <th>BOARD ID</th>
+                </tr>
+              </thead>
+              <tbody id="vendorTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel overrides-panel">
+        <div class="panel-header-row">
+          <div>
+            <span class="micro-label">06 / DEVICE OVERRIDES</span>
+            <h2 class="panel-title">Tree Parameters</h2>
+          </div>
+          <div class="override-header-right">
+            <span id="treePathPreview" class="mono-meta path-highlight">device/oem/generic_device</span>
+            <button type="button" id="resetOverridesBtn" class="btn-inline">RESET DETECTED</button>
+          </div>
+        </div>
+
+        <div class="overrides-grid">
+          <label class="field-group">
+            <span class="field-label">DEVICE_CODENAME</span>
+            <input type="text" id="inputCodename" class="field-input mono" spellcheck="false" autocomplete="off">
+          </label>
+          <label class="field-group">
+            <span class="field-label">DEVICE_MANUFACTURER</span>
+            <input type="text" id="inputManufacturer" class="field-input mono" spellcheck="false" autocomplete="off">
+          </label>
+          <label class="field-group">
+            <span class="field-label">DEVICE_MODEL</span>
+            <input type="text" id="inputModel" class="field-input" spellcheck="false" autocomplete="off">
+          </label>
+          <label class="field-group">
+            <span class="field-label">TARGET_ARCH</span>
+            <select id="inputArch" class="field-input mono">
+              <option value="arm64">arm64 (arm64-v8a)</option>
+              <option value="arm">arm (armeabi-v7a)</option>
+              <option value="x86_64">x86_64</option>
+              <option value="x86">x86</option>
+            </select>
+          </label>
+        </div>
+      </section>
+
+      <section class="panel explorer-panel">
+        <div class="explorer-topbar">
+          <div>
+            <span class="micro-label">07 / TWRP DEVICE TREE OUTPUT</span>
+            <h2 class="panel-title">Generated Makefiles, Fstab &amp; Prebuilt Artifacts</h2>
+          </div>
+          <div class="explorer-actions">
+            <button type="button" id="copyFileBtn" class="btn btn-secondary">COPY ACTIVE FILE</button>
+            <button type="button" id="downloadZipBtn" class="btn btn-emerald">DOWNLOAD ZIP</button>
+          </div>
+        </div>
+
+        <div id="fileTabs" class="file-tabs" role="tablist"></div>
+
+        <div class="code-meta-bar">
+          <span id="activeFilePath" class="mono code-filepath">BoardConfig.mk</span>
+          <div class="code-meta-right">
+            <span id="activeFileType" class="badge badge-ink">MAKEFILE</span>
+            <span id="activeFileStats" class="mono-meta">0 lines</span>
+          </div>
+        </div>
+
+        <div id="binaryNoticeBar" class="binary-notice" hidden>
+          <span id="binaryNoticeText"></span>
+          <button type="button" id="downloadArtifactBtn" class="btn-inline">DOWNLOAD RAW BINARY</button>
+        </div>
+
+        <div class="code-viewer-wrap">
+          <div id="codeLineNumbers" class="line-numbers mono" aria-hidden="true"></div>
+          <pre id="codeContent" class="code-content mono"></pre>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="app-footer">
+    <div class="container footer-inner">
+      <span class="mono-meta">BOOTIMG.TWRP / AOSP BOOTIMG.H v0-v4 PARSER</span>
+      <span class="mono-meta">LOCAL BROWSER EXECUTION / ZERO NETWORK TRANSMISSION</span>
+    </div>
+  </footer>
+
+  <script defer src="js/binary-utils.js"></script>
+  <script defer src="js/boot-parser.js"></script>
+  <script defer src="js/twrp-generator.js"></script>
+  <script defer src="js/zip-writer.js"></script>
+  <script defer src="js/sample-images.js"></script>
+  <script defer src="js/app.js"></script>
+</body>
+</html>
