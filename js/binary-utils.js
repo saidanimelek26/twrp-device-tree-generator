@@ -174,6 +174,7 @@
 
   function detectCompression(bytes) {
     if (!bytes || bytes.length < 4) return 'UNKNOWN';
+    if (bytes[0] === 0x50 && bytes[1] === 0x4B && (bytes[2] === 0x03 || bytes[2] === 0x05) && (bytes[3] === 0x04 || bytes[3] === 0x06)) return 'ZIP';
     if (bytes[0] === 0x1F && bytes[1] === 0x8B) return 'GZIP';
     if (bytes[0] === 0x04 && bytes[1] === 0x22 && bytes[2] === 0x4D && bytes[3] === 0x18) return 'LZ4';
     if (bytes[0] === 0x02 && bytes[1] === 0x21 && bytes[2] === 0x4C && bytes[3] === 0x18) return 'LZ4_LEGACY';
@@ -182,6 +183,7 @@
     if (bytes[0] === 0x42 && bytes[1] === 0x5A && bytes[2] === 0x68) return 'BZIP2';
     if (bytes[0] === 0x5D && bytes[1] === 0x00 && bytes[2] === 0x00) return 'LZMA';
     if (bytes[0] === 0x89 && bytes[1] === 0x4C && bytes[2] === 0x5A && bytes[3] === 0x4F) return 'LZO';
+    if (bytes.length >= 263 && readAscii(bytes, 257, 5) === 'ustar') return 'TAR';
     if (bytes.length >= 6 && readAscii(bytes, 0, 6) === '070701') return 'RAW_CPIO';
     if (bytes.length >= 60 && bytes[56] === 0x41 && bytes[57] === 0x52 && bytes[58] === 0x4D && bytes[59] === 0x64) return 'RAW_IMAGE_ARM64';
     if (bytes.length >= 40 && bytes[36] === 0x18 && bytes[37] === 0x28 && bytes[38] === 0x6F && bytes[39] === 0x01) return 'ZIMAGE_ARM';
@@ -189,13 +191,34 @@
     return 'RAW';
   }
 
-  function lz4DecompressBlock(src, srcOffset, srcLen, maxOut) {
-    const out = [];
+  function createGrowableBuffer(initialCapacity, maxCapacity) {
+    const cap = Math.min(Math.max(initialCapacity || 65536, 4096), maxCapacity);
+    return {
+      buf: new Uint8Array(cap),
+      len: 0,
+      max: maxCapacity
+    };
+  }
+
+  function ensureCapacity(state, needed) {
+    if (needed <= state.buf.length) return true;
+    if (needed > state.max) return false;
+    let nextCap = state.buf.length;
+    while (nextCap < needed) {
+      nextCap = Math.min(nextCap * 2, state.max);
+    }
+    const next = new Uint8Array(nextCap);
+    next.set(state.buf.subarray(0, state.len), 0);
+    state.buf = next;
+    return true;
+  }
+
+  function lz4DecodeBlockInto(src, srcOffset, srcLen, state, minBasePos) {
     let pos = srcOffset;
     const end = srcOffset + srcLen;
-    const limit = maxOut || (64 * 1024 * 1024);
+    const basePos = minBasePos || 0;
 
-    while (pos < end && out.length < limit) {
+    while (pos < end && state.len < state.max) {
       const token = src[pos++];
       let literalLen = token >>> 4;
       if (literalLen === 15) {
@@ -208,14 +231,18 @@
       if (pos + literalLen > end) {
         literalLen = Math.max(0, end - pos);
       }
-      for (let i = 0; i < literalLen; i += 1) {
-        out.push(src[pos++]);
+      if (literalLen > 0) {
+        const writeLen = Math.min(literalLen, state.max - state.len);
+        if (!ensureCapacity(state, state.len + writeLen)) break;
+        state.buf.set(src.subarray(pos, pos + writeLen), state.len);
+        state.len += writeLen;
+        pos += literalLen;
       }
-      if (pos >= end) break;
+      if (pos >= end || state.len >= state.max) break;
       if (pos + 2 > end) break;
       const offset = src[pos] | (src[pos + 1] << 8);
       pos += 2;
-      if (offset === 0 || offset > out.length) break;
+      if (offset === 0 || state.len - offset < basePos) break;
       let matchLen = (token & 0x0F) + 4;
       if ((token & 0x0F) === 15) {
         let extra = 255;
@@ -224,97 +251,153 @@
           matchLen += extra;
         }
       }
-      let matchPos = out.length - offset;
-      for (let i = 0; i < matchLen && out.length < limit; i += 1) {
-        out.push(out[matchPos++]);
+      const copyLen = Math.min(matchLen, state.max - state.len);
+      if (!ensureCapacity(state, state.len + copyLen)) break;
+      let matchPos = state.len - offset;
+      const out = state.buf;
+      let outPos = state.len;
+      if (offset >= copyLen) {
+        out.copyWithin(outPos, matchPos, matchPos + copyLen);
+        outPos += copyLen;
+      } else {
+        for (let i = 0; i < copyLen; i += 1) {
+          out[outPos++] = out[matchPos++];
+        }
       }
+      state.len = outPos;
     }
-    return new Uint8Array(out);
   }
 
   function decompressLz4Legacy(bytes, maxOut) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    let pos = 4;
-    const chunks = [];
-    let total = 0;
-    const limit = maxOut || (48 * 1024 * 1024);
+    const limit = maxOut || (256 * 1024 * 1024);
+    const state = createGrowableBuffer(Math.min(bytes.length * 3, limit), limit);
+    let pos = 0;
 
-    while (pos + 4 <= bytes.length && total < limit) {
-      const blockSize = view.getUint32(pos, true);
-      pos += 4;
-      if (blockSize === 0 || blockSize === 0x184C2102) {
-        if (blockSize === 0x184C2102) continue;
+    while (pos + 4 <= bytes.length && state.len < limit) {
+      const magic = view.getUint32(pos, true);
+      if (magic === 0x184C2102) {
+        pos += 4;
+      } else if (pos === 0) {
+        return null;
+      } else {
         break;
       }
-      if (pos + blockSize > bytes.length) break;
-      const decoded = lz4DecompressBlock(bytes, pos, blockSize, limit - total);
-      chunks.push(decoded);
-      total += decoded.length;
-      pos += blockSize;
+      while (pos + 4 <= bytes.length && state.len < limit) {
+        const blockSize = view.getUint32(pos, true);
+        if (blockSize === 0x184C2102 || blockSize === 0x184D2204) {
+          break;
+        }
+        pos += 4;
+        if (blockSize === 0) break;
+        if (pos + blockSize > bytes.length) {
+          const avail = bytes.length - pos;
+          if (avail > 0) {
+            const blockStart = state.len;
+            lz4DecodeBlockInto(bytes, pos, avail, state, blockStart);
+          }
+          pos = bytes.length;
+          break;
+        }
+        const blockStart = state.len;
+        lz4DecodeBlockInto(bytes, pos, blockSize, state, blockStart);
+        pos += blockSize;
+      }
     }
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (let i = 0; i < chunks.length; i += 1) {
-      merged.set(chunks[i], offset);
-      offset += chunks[i].length;
-    }
-    return merged;
+    return state.buf.subarray(0, state.len);
   }
 
   function decompressLz4Frame(bytes, maxOut) {
-    if (bytes.length < 7) return null;
+    if (!bytes || bytes.length < 7) return null;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const flg = bytes[4];
-    const hasBlockChecksum = (flg & 0x10) !== 0;
-    const hasContentSize = (flg & 0x08) !== 0;
-    const hasDictId = (flg & 0x01) !== 0;
-    let pos = 6;
-    if (hasContentSize) pos += 8;
-    if (hasDictId) pos += 4;
-    pos += 1;
+    const limit = maxOut || (256 * 1024 * 1024);
+    let initialCap = Math.min(Math.max(bytes.length * 3, 65536), limit);
 
-    const chunks = [];
-    let total = 0;
-    const limit = maxOut || (48 * 1024 * 1024);
-
-    while (pos + 4 <= bytes.length && total < limit) {
-      const rawSize = view.getUint32(pos, true);
-      pos += 4;
-      if (rawSize === 0) break;
-      const isUncompressed = (rawSize & 0x80000000) !== 0;
-      const blockSize = rawSize & 0x7FFFFFFF;
-      if (pos + blockSize > bytes.length) break;
-      let decoded;
-      if (isUncompressed) {
-        decoded = bytes.subarray(pos, pos + blockSize);
-      } else {
-        decoded = lz4DecompressBlock(bytes, pos, blockSize, limit - total);
+    if (bytes.length >= 15 && view.getUint32(0, true) === 0x184D2204 && (bytes[4] & 0x08) !== 0) {
+      const declaredSize = Number(readUint64LE(view, 6));
+      if (declaredSize > 0 && declaredSize <= limit) {
+        initialCap = declaredSize;
       }
-      chunks.push(decoded);
-      total += decoded.length;
-      pos += blockSize;
-      if (hasBlockChecksum) pos += 4;
     }
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (let i = 0; i < chunks.length; i += 1) {
-      merged.set(chunks[i], offset);
-      offset += chunks[i].length;
+
+    const state = createGrowableBuffer(initialCap, limit);
+    let pos = 0;
+    let decodedFrames = 0;
+
+    while (pos + 4 <= bytes.length && state.len < limit) {
+      const magic = view.getUint32(pos, true);
+      if ((magic & 0xFFFFFFF0) === 0x184D2A50) {
+        if (pos + 8 > bytes.length) break;
+        const skipLen = view.getUint32(pos + 4, true);
+        pos += 8 + skipLen;
+        continue;
+      }
+      if (magic !== 0x184D2204) {
+        break;
+      }
+      if (pos + 7 > bytes.length) break;
+      const flg = bytes[pos + 4];
+      const versionBits = (flg >>> 6) & 0x03;
+      if (versionBits !== 1) break;
+      const blockIndep = (flg & 0x20) !== 0;
+      const hasBlockChecksum = (flg & 0x10) !== 0;
+      const hasContentSize = (flg & 0x08) !== 0;
+      const hasContentChecksum = (flg & 0x04) !== 0;
+      const hasDictId = (flg & 0x01) !== 0;
+
+      pos += 6;
+      if (hasContentSize) pos += 8;
+      if (hasDictId) pos += 4;
+      pos += 1;
+
+      const frameStartOut = state.len;
+      decodedFrames += 1;
+
+      while (pos + 4 <= bytes.length && state.len < limit) {
+        const rawSize = view.getUint32(pos, true);
+        pos += 4;
+        if (rawSize === 0) {
+          if (hasContentChecksum && pos + 4 <= bytes.length) {
+            pos += 4;
+          }
+          break;
+        }
+        const isUncompressed = (rawSize & 0x80000000) !== 0;
+        const blockSize = rawSize & 0x7FFFFFFF;
+        if (pos + blockSize > bytes.length) break;
+        if (isUncompressed) {
+          const copyLen = Math.min(blockSize, limit - state.len);
+          if (copyLen > 0 && ensureCapacity(state, state.len + copyLen)) {
+            state.buf.set(bytes.subarray(pos, pos + copyLen), state.len);
+            state.len += copyLen;
+          }
+        } else {
+          const minBase = blockIndep ? state.len : frameStartOut;
+          lz4DecodeBlockInto(bytes, pos, blockSize, state, minBase);
+        }
+        pos += blockSize;
+        if (hasBlockChecksum) pos += 4;
+      }
     }
-    return merged;
+
+    if (decodedFrames === 0) return null;
+    return state.buf.subarray(0, state.len);
   }
 
-  async function decompressGzip(bytes, maxBytes) {
+  async function decompressWithStream(bytes, format, maxBytes) {
     if (typeof global.DecompressionStream !== 'function') return null;
-    const limit = maxBytes || (64 * 1024 * 1024);
+    const limit = maxBytes || (256 * 1024 * 1024);
     try {
-      const ds = new global.DecompressionStream('gzip');
+      const ds = new global.DecompressionStream(format);
       const writer = ds.writable.getWriter();
       const reader = ds.readable.getReader();
 
       const writePromise = (async function () {
         try {
-          await writer.write(bytes);
+          const chunkSize = 2 * 1024 * 1024;
+          for (let off = 0; off < bytes.length; off += chunkSize) {
+            await writer.write(bytes.subarray(off, Math.min(bytes.length, off + chunkSize)));
+          }
           await writer.close();
         } catch (err) {
           return;
@@ -350,6 +433,208 @@
     } catch (err) {
       return null;
     }
+  }
+
+  async function decompressGzip(bytes, maxBytes) {
+    return decompressWithStream(bytes, 'gzip', maxBytes);
+  }
+
+  async function decompressDeflateRaw(bytes, maxBytes) {
+    return decompressWithStream(bytes, 'deflate-raw', maxBytes);
+  }
+
+  function parseZipEntries(bytes) {
+    if (!bytes || bytes.length < 22) return [];
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let eocdOffset = -1;
+    const minOff = Math.max(0, bytes.length - 65557);
+
+    for (let i = bytes.length - 22; i >= minOff; i -= 1) {
+      if (bytes[i] === 0x50 && bytes[i + 1] === 0x4B && bytes[i + 2] === 0x05 && bytes[i + 3] === 0x06) {
+        const commentLen = view.getUint16(i + 20, true);
+        if (i + 22 + commentLen === bytes.length) {
+          eocdOffset = i;
+          break;
+        }
+      }
+    }
+
+    const entries = [];
+    if (eocdOffset >= 0) {
+      let entryCount = view.getUint16(eocdOffset + 10, true);
+      let cdSize = view.getUint32(eocdOffset + 12, true);
+      let cdOffset = view.getUint32(eocdOffset + 16, true);
+
+      if ((cdOffset === 0xFFFFFFFF || cdSize === 0xFFFFFFFF || entryCount === 0xFFFF) && eocdOffset >= 20) {
+        const locOff = eocdOffset - 20;
+        if (view.getUint32(locOff, true) === 0x07064B50) {
+          const z64Off = Number(readUint64LE(view, locOff + 8));
+          if (z64Off >= 0 && z64Off + 56 <= bytes.length && view.getUint32(z64Off, true) === 0x06064B50) {
+            entryCount = Number(readUint64LE(view, z64Off + 32));
+            cdSize = Number(readUint64LE(view, z64Off + 40));
+            cdOffset = Number(readUint64LE(view, z64Off + 48));
+          }
+        }
+      }
+
+      let pos = cdOffset;
+      const cdEnd = Math.min(bytes.length, cdOffset + cdSize);
+      const maxRead = Math.min(entryCount, 20000);
+
+      for (let i = 0; i < maxRead && pos + 46 <= cdEnd; i += 1) {
+        if (view.getUint32(pos, true) !== 0x02014B50) break;
+        const method = view.getUint16(pos + 10, true);
+        let compSize = view.getUint32(pos + 20, true);
+        let uncompSize = view.getUint32(pos + 24, true);
+        const nameLen = view.getUint16(pos + 28, true);
+        const extraLen = view.getUint16(pos + 30, true);
+        const commentLen = view.getUint16(pos + 32, true);
+        let localOffset = view.getUint32(pos + 42, true);
+
+        const nameStart = pos + 46;
+        const extraStart = nameStart + nameLen;
+        if (extraStart + extraLen > bytes.length) break;
+        const name = textDecoderUtf8.decode(bytes.subarray(nameStart, extraStart));
+
+        if (uncompSize === 0xFFFFFFFF || compSize === 0xFFFFFFFF || localOffset === 0xFFFFFFFF) {
+          let ep = extraStart;
+          const epEnd = extraStart + extraLen;
+          while (ep + 4 <= epEnd) {
+            const headerId = view.getUint16(ep, true);
+            const dataSize = view.getUint16(ep + 2, true);
+            ep += 4;
+            if (headerId === 0x0001 && ep + dataSize <= epEnd) {
+              let zp = ep;
+              if (uncompSize === 0xFFFFFFFF && zp + 8 <= ep + dataSize) {
+                uncompSize = Number(readUint64LE(view, zp));
+                zp += 8;
+              }
+              if (compSize === 0xFFFFFFFF && zp + 8 <= ep + dataSize) {
+                compSize = Number(readUint64LE(view, zp));
+                zp += 8;
+              }
+              if (localOffset === 0xFFFFFFFF && zp + 8 <= ep + dataSize) {
+                localOffset = Number(readUint64LE(view, zp));
+              }
+              break;
+            }
+            ep += dataSize;
+          }
+        }
+
+        entries.push({
+          name: name,
+          method: method,
+          compressedSize: compSize,
+          uncompressedSize: uncompSize,
+          localHeaderOffset: localOffset,
+          isDir: name.endsWith('/')
+        });
+        pos = extraStart + extraLen + commentLen;
+      }
+      return entries;
+    }
+
+    let pos = 0;
+    while (pos + 30 <= bytes.length && entries.length < 4096) {
+      if (view.getUint32(pos, true) !== 0x04034B50) break;
+      const flags = view.getUint16(pos + 6, true);
+      const method = view.getUint16(pos + 8, true);
+      const compSize = view.getUint32(pos + 18, true);
+      const uncompSize = view.getUint32(pos + 22, true);
+      const nameLen = view.getUint16(pos + 26, true);
+      const extraLen = view.getUint16(pos + 28, true);
+      const dataStart = pos + 30 + nameLen + extraLen;
+      if (dataStart > bytes.length || (flags & 0x08) !== 0) break;
+      const name = textDecoderUtf8.decode(bytes.subarray(pos + 30, pos + 30 + nameLen));
+      entries.push({
+        name: name,
+        method: method,
+        compressedSize: compSize,
+        uncompressedSize: uncompSize,
+        localHeaderOffset: pos,
+        isDir: name.endsWith('/')
+      });
+      pos = dataStart + compSize;
+    }
+
+    return entries;
+  }
+
+  async function extractZipEntry(bytes, entry, maxBytes) {
+    if (!bytes || !entry) return null;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const off = entry.localHeaderOffset;
+    if (off < 0 || off + 30 > bytes.length) return null;
+    if (view.getUint32(off, true) !== 0x04034B50) return null;
+    const nameLen = view.getUint16(off + 26, true);
+    const extraLen = view.getUint16(off + 28, true);
+    const dataStart = off + 30 + nameLen + extraLen;
+    const dataEnd = dataStart + entry.compressedSize;
+    if (dataStart > bytes.length || dataEnd > bytes.length) return null;
+
+    const rawSlice = bytes.subarray(dataStart, dataEnd);
+    if (entry.method === 0) {
+      return rawSlice;
+    }
+    if (entry.method === 8) {
+      return decompressDeflateRaw(rawSlice, maxBytes || (256 * 1024 * 1024));
+    }
+    return null;
+  }
+
+  function parseTarOctalOrBinary(bytes, offset, length) {
+    if (bytes[offset] & 0x80) {
+      let val = 0;
+      for (let i = 1; i < length; i += 1) {
+        val = (val * 256) + bytes[offset + i];
+      }
+      return val;
+    }
+    const str = readAscii(bytes, offset, length).trim();
+    if (!str) return 0;
+    const parsed = parseInt(str, 8);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  function parseTarEntries(bytes) {
+    const entries = [];
+    if (!bytes || bytes.length < 512) return entries;
+    let offset = 0;
+
+    while (offset + 512 <= bytes.length && entries.length < 8192) {
+      let allZero = true;
+      for (let i = 0; i < 512; i += 1) {
+        if (bytes[offset + i] !== 0) {
+          allZero = false;
+          break;
+        }
+      }
+      if (allZero) break;
+
+      const magic = readAscii(bytes, offset + 257, 5);
+      if (magic !== 'ustar' && offset > 0) break;
+
+      const baseName = readUtf8(bytes, offset, 100);
+      const prefix = readUtf8(bytes, offset + 345, 155);
+      const name = prefix ? (prefix + '/' + baseName) : baseName;
+      const size = parseTarOctalOrBinary(bytes, offset + 124, 12);
+      const typeFlag = bytes[offset + 156];
+      const dataStart = offset + 512;
+      const dataEnd = Math.min(bytes.length, dataStart + size);
+
+      if ((typeFlag === 0 || typeFlag === 48) && name && size > 0 && dataStart <= bytes.length) {
+        entries.push({
+          name: name,
+          size: size,
+          data: bytes.subarray(dataStart, dataEnd)
+        });
+      }
+
+      offset = dataStart + alignUp(size, 512);
+    }
+
+    return entries;
   }
 
   async function decompressPayload(bytes, maxBytes) {
@@ -617,6 +902,13 @@
     computeSha256: computeSha256,
     detectCompression: detectCompression,
     decompressPayload: decompressPayload,
+    decompressLz4Frame: decompressLz4Frame,
+    decompressLz4Legacy: decompressLz4Legacy,
+    decompressGzip: decompressGzip,
+    decompressDeflateRaw: decompressDeflateRaw,
+    parseZipEntries: parseZipEntries,
+    extractZipEntry: extractZipEntry,
+    parseTarEntries: parseTarEntries,
     parseCpioArchive: parseCpioArchive,
     parseFdtBlob: parseFdtBlob,
     scanEmbeddedDtbs: scanEmbeddedDtbs,

@@ -2,6 +2,7 @@
   'use strict';
 
   const B = global.TWRPForge.Binary;
+  const Unpacker = global.TWRPForge.Unpacker;
   const Parser = global.TWRPForge.Parser;
   const Generator = global.TWRPForge.Generator;
   const ZipWriter = global.TWRPForge.ZipWriter;
@@ -11,6 +12,9 @@
     parsed: null,
     tree: null,
     activeFilePath: 'BoardConfig.mk',
+    archiveCandidates: [],
+    archiveStats: null,
+    activeCandidateIndex: 0,
     overrides: {
       codename: '',
       manufacturer: '',
@@ -39,6 +43,17 @@
   function clearError() {
     el('errorBanner').hidden = true;
     el('errorMessage').textContent = '';
+  }
+
+  function setUnpackStatus(message) {
+    const bar = el('unpackStatusBar');
+    if (!message) {
+      bar.hidden = true;
+      el('unpackStatusText').textContent = '';
+    } else {
+      el('unpackStatusText').textContent = message;
+      bar.hidden = false;
+    }
   }
 
   function readFileAsArrayBuffer(file) {
@@ -424,20 +439,121 @@
     el('inputArch').value = state.overrides.arch;
   }
 
+  function renderArchiveCandidates() {
+    const bar = el('archiveCandidatesBar');
+    const list = el('candidatesList');
+    const mergeBtn = el('mergeArchivePairBtn');
+    const cands = state.archiveCandidates || [];
+
+    if (cands.length <= 1) {
+      bar.hidden = true;
+      list.innerHTML = '';
+      mergeBtn.hidden = true;
+      return;
+    }
+
+    bar.hidden = false;
+    const stats = state.archiveStats;
+    const sourceLabel = stats ? (stats.inputName + ' (' + cands.length + ' BOOT IMAGES FOUND)') : (cands.length + ' IMAGES FOUND');
+    el('candidatesSummary').textContent = 'EXTRACTED FROM ' + sourceLabel.toUpperCase();
+
+    const hasBootGki = cands.some(function (c) { return c.magic === 'ANDROID!' && c.headerVersion >= 3; });
+    const hasVendorBoot = cands.some(function (c) { return c.magic === 'VNDRBOOT'; });
+    mergeBtn.hidden = !(hasBootGki && hasVendorBoot);
+
+    list.innerHTML = cands.map(function (cand, idx) {
+      const sel = idx === state.activeCandidateIndex ? ' is-selected' : '';
+      const chainText = cand.compressionChain.length > 0 ? (' [' + cand.compressionChain.join(' -> ') + ']') : '';
+      return (
+        '<button type="button" class="candidate-chip' + sel + '" data-cand-index="' + idx + '">' +
+          '<span>' + escapeHtml(cand.name) + '</span>' +
+          '<span class="candidate-chip-meta">' + escapeHtml(cand.magic + ' v' + cand.headerVersion + ' / ' + B.formatBytes(cand.size) + chainText) + '</span>' +
+        '</button>'
+      );
+    }).join('');
+  }
+
+  function updateContainerBadge(candidate) {
+    const badge = el('metaContainerBadge');
+    if (candidate && candidate.compressionChain && candidate.compressionChain.length > 0) {
+      badge.textContent = 'UNPACKED: ' + candidate.compressionChain.join(' -> ');
+      badge.hidden = false;
+    } else {
+      badge.hidden = true;
+    }
+  }
+
+  async function selectArchiveCandidate(index) {
+    const cands = state.archiveCandidates || [];
+    if (index < 0 || index >= cands.length) return;
+    clearError();
+    try {
+      state.activeCandidateIndex = index;
+      const cand = cands[index];
+      const parsed = await Parser.parseBootImage(cand.buffer, cand.name);
+      state.parsed = parsed;
+      renderParsedTelemetry(state.parsed);
+      updateContainerBadge(cand);
+      renderArchiveCandidates();
+      syncOverridesFromParsed(state.parsed);
+      regenerateTree();
+    } catch (err) {
+      showError(err && err.message ? err.message : 'Unable to parse selected archive image.');
+    }
+  }
+
+  async function mergeArchiveBootAndVendor() {
+    const cands = state.archiveCandidates || [];
+    const bootCand = cands.find(function (c) { return c.magic === 'ANDROID!' && c.headerVersion >= 3; });
+    const vendorCand = cands.find(function (c) { return c.magic === 'VNDRBOOT'; });
+    if (!bootCand || !vendorCand) return;
+    clearError();
+    try {
+      setUnpackStatus('Parsing and merging boot + vendor_boot from archive...');
+      const parsedBoot = await Parser.parseBootImage(bootCand.buffer, bootCand.name);
+      const parsedVendor = await Parser.parseBootImage(vendorCand.buffer, vendorCand.name);
+      state.parsed = Parser.mergeCompanionImages(parsedBoot, parsedVendor);
+      state.activeCandidateIndex = -1;
+      renderParsedTelemetry(state.parsed);
+      updateContainerBadge(vendorCand);
+      renderArchiveCandidates();
+      syncOverridesFromParsed(state.parsed);
+      regenerateTree();
+    } catch (err) {
+      showError(err && err.message ? err.message : 'Unable to merge boot and vendor_boot images.');
+    } finally {
+      setUnpackStatus('');
+    }
+  }
+
   async function ingestBuffer(arrayBuffer, fileName, isCompanion) {
     clearError();
     try {
-      const parsed = await Parser.parseBootImage(arrayBuffer, fileName);
+      const unpacked = await Unpacker.unpackInputContainer(arrayBuffer, fileName, function (msg) {
+        setUnpackStatus(msg);
+      });
+      const primaryCand = unpacked.candidates[0];
+      setUnpackStatus('Parsing ' + primaryCand.name + ' (' + primaryCand.magic + ' v' + primaryCand.headerVersion + ')...');
+      const parsed = await Parser.parseBootImage(primaryCand.buffer, primaryCand.name);
+
       if (isCompanion && state.parsed) {
         state.parsed = Parser.mergeCompanionImages(state.parsed, parsed);
       } else {
         state.parsed = parsed;
+        state.archiveCandidates = unpacked.candidates;
+        state.archiveStats = unpacked.stats;
+        state.activeCandidateIndex = 0;
       }
+
       renderParsedTelemetry(state.parsed);
+      updateContainerBadge(primaryCand);
+      renderArchiveCandidates();
       syncOverridesFromParsed(state.parsed);
       regenerateTree();
     } catch (err) {
       showError(err && err.message ? err.message : 'Unable to parse Android boot image.');
+    } finally {
+      setUnpackStatus('');
     }
   }
 
@@ -665,6 +781,18 @@
       if (active) {
         copyTextWithFeedback(active.content, this, 'COPIED');
       }
+    });
+
+    el('candidatesList').addEventListener('click', function (ev) {
+      const chip = ev.target.closest('[data-cand-index]');
+      if (!chip) return;
+      ev.stopPropagation();
+      selectArchiveCandidate(parseInt(chip.getAttribute('data-cand-index'), 10));
+    });
+
+    el('mergeArchivePairBtn').addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      mergeArchiveBootAndVendor();
     });
 
     el('downloadArtifactBtn').addEventListener('click', downloadActiveBinaryArtifact);

@@ -85,23 +85,26 @@
           <span class="micro-label">01 / BINARY INGESTION</span>
           <h2 class="panel-title">Target Image Buffer</h2>
         </div>
-        <span class="mono-meta">SUPPORTED: ANDROID! v0-v4 | VNDRBOOT v3-v4</span>
+        <span class="mono-meta">SUPPORTED: ANDROID! v0-v4 | VNDRBOOT v3-v4 | LZ4 | ZIP | TAR.MD5</span>
       </div>
 
       <div id="dropzone" class="dropzone" aria-label="Android boot image dropzone">
-        <input type="file" id="fileInput" accept=".img,.bin,application/octet-stream" hidden>
-        <input type="file" id="companionInput" accept=".img,.bin,application/octet-stream" hidden>
+        <input type="file" id="fileInput" accept=".img,.bin,.lz4,.zip,.gz,.tar,.md5,application/octet-stream,application/zip" hidden>
+        <input type="file" id="companionInput" accept=".img,.bin,.lz4,.zip,.gz,.tar,.md5,application/octet-stream,application/zip" hidden>
 
         <div id="dropEmptyState" class="drop-empty">
           <div class="drop-spec-row">
             <span class="spec-chip">boot.img</span>
             <span class="spec-chip">recovery.img</span>
             <span class="spec-chip">vendor_boot.img</span>
+            <span class="spec-chip">.img.lz4</span>
+            <span class="spec-chip">.zip</span>
+            <span class="spec-chip">.tar.md5</span>
           </div>
-          <p class="drop-headline">DROP BINARY IMAGE HERE OR SELECT FROM DISK</p>
-          <p class="drop-subline">Zero upload. Raw header parsing, SHA-256 hashing, DTB scanning, and CPIO unpacking run locally in browser memory.</p>
+          <p class="drop-headline">DROP BINARY IMAGE, LZ4 STREAM, OR ZIP ARCHIVE</p>
+          <p class="drop-subline">Zero upload. Automatically unpacks LZ4, ZIP, GZIP, and TAR containers locally in browser memory, locates boot/recovery/vendor_boot headers, and builds the TWRP tree.</p>
           <div class="drop-actions">
-            <button type="button" id="browseBtn" class="btn btn-primary">SELECT IMAGE FILE</button>
+            <button type="button" id="browseBtn" class="btn btn-primary">SELECT IMAGE OR ARCHIVE</button>
             <button type="button" id="openSamplesInlineBtn" class="btn btn-secondary">LOAD REFERENCE FIXTURE</button>
           </div>
         </div>
@@ -112,6 +115,7 @@
               <div class="loaded-badges">
                 <span id="metaMagicBadge" class="badge badge-cobalt">ANDROID! v0</span>
                 <span id="metaRoleBadge" class="badge badge-ink">RECOVERY</span>
+                <span id="metaContainerBadge" class="badge badge-amber" hidden>UNPACKED: LZ4</span>
                 <span id="metaAvbBadge" class="badge badge-emerald" hidden>AVB v2</span>
               </div>
               <div id="metaFileName" class="loaded-filename">recovery.img</div>
@@ -120,6 +124,14 @@
               <button type="button" id="companionBtn" class="btn btn-outline-emerald" hidden>PAIR COMPANION IMAGE</button>
               <button type="button" id="replaceBtn" class="btn btn-secondary">REPLACE BINARY</button>
             </div>
+          </div>
+
+          <div id="archiveCandidatesBar" class="candidates-bar" hidden>
+            <div class="candidates-head">
+              <span id="candidatesSummary" class="micro-label">EXTRACTED ARCHIVE IMAGES</span>
+              <button type="button" id="mergeArchivePairBtn" class="btn-inline" hidden>MERGE BOOT + VENDOR_BOOT</button>
+            </div>
+            <div id="candidatesList" class="candidates-list"></div>
           </div>
 
           <div class="telemetry-strip">
@@ -144,6 +156,11 @@
             </div>
           </div>
         </div>
+      </div>
+
+      <div id="unpackStatusBar" class="unpack-status-bar" hidden>
+        <span class="status-tag">UNPACKING</span>
+        <span id="unpackStatusText" class="status-text mono">Inspecting container...</span>
       </div>
 
       <div id="errorBanner" class="error-banner" hidden>
@@ -375,6 +392,7 @@
   </footer>
 
   <script defer src="js/binary-utils.js"></script>
+  <script defer src="js/container-unpacker.js"></script>
   <script defer src="js/boot-parser.js"></script>
   <script defer src="js/twrp-generator.js"></script>
   <script defer src="js/zip-writer.js"></script>
