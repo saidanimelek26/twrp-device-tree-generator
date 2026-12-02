@@ -2,6 +2,7 @@
   'use strict';
 
   const B = global.TWRPForge.Binary;
+  const Fstab = global.TWRPForge.Fstab;
 
   function sanitizeToken(value, fallback) {
     const cleaned = String(value || '')
@@ -11,21 +12,6 @@
       .replace(/_+/g, '_')
       .replace(/^_+|_+$/g, '');
     return cleaned || fallback;
-  }
-
-  function detectBlockPrefix(parsed) {
-    const fstabs = parsed.ramdisk && parsed.ramdisk.fstabs ? parsed.ramdisk.fstabs : [];
-    const byNameRe = new RegExp('(/dev/block/[^\\s]+/by-name)/');
-    for (let i = 0; i < fstabs.length; i += 1) {
-      const m = fstabs[i].content.match(byNameRe);
-      if (m) return m[1];
-    }
-    const vendor = parsed.soc ? parsed.soc.vendor : 'generic';
-    if (vendor === 'qcom') return '/dev/block/bootdevice/by-name';
-    if (vendor === 'mediatek') return '/dev/block/by-name';
-    if (vendor === 'exynos') return '/dev/block/by-name';
-    if (vendor === 'tensor') return '/dev/block/by-name';
-    return '/dev/block/bootdevice/by-name';
   }
 
   function buildAndroidMk(codename) {
@@ -289,20 +275,34 @@
       lines.push('BOARD_HAS_LARGE_FILESYSTEM := true');
       lines.push('BOARD_SUPPRESS_SECURE_ERASE := true');
     }
+    const fstab = parsed.fstab || Fstab.analyzeFstabs(parsed);
     lines.push('BOARD_FLASH_BLOCK_SIZE := ' + (h.pageSize * 64));
     lines.push('TARGET_USERIMAGES_USE_EXT4 := true');
-    lines.push('TARGET_USERIMAGES_USE_F2FS := true');
+    if (fstab.usesF2fs || cls.era === 'MODERN' || fstab.origin === 'SYNTHESIZED') {
+      lines.push('TARGET_USERIMAGES_USE_F2FS := true');
+    }
+    if (fstab.usesErofs) {
+      lines.push('BOARD_USES_EROFS := true');
+    }
     lines.push('');
 
     if (cls.isDynamic) {
       const groupName = sanitizeToken(cfg.manufacturer, 'oem') + '_dynamic_partitions';
       const groupUpper = groupName.toUpperCase();
+      const dynamicList = fstab.logicalPartitions && fstab.logicalPartitions.length > 0
+        ? fstab.logicalPartitions.join(' ')
+        : 'system system_ext product vendor odm';
       lines.push('BOARD_SUPER_PARTITION_SIZE := 9126805504');
       lines.push('BOARD_SUPER_PARTITION_GROUPS := ' + groupName);
       lines.push('BOARD_' + groupUpper + '_SIZE := 9122611200');
-      lines.push('BOARD_' + groupUpper + '_PARTITION_LIST := system system_ext product vendor odm');
-      lines.push('BOARD_USES_METADATA_PARTITION := true');
-      lines.push('BOARD_ROOT_EXTRA_FOLDERS += metadata');
+      lines.push('BOARD_' + groupUpper + '_PARTITION_LIST := ' + dynamicList);
+      if (fstab.hasMetadata || fstab.origin === 'SYNTHESIZED') {
+        lines.push('BOARD_USES_METADATA_PARTITION := true');
+      }
+      const extraFolders = fstab.extraRootFolders && fstab.extraRootFolders.length > 0
+        ? fstab.extraRootFolders
+        : ['metadata'];
+      lines.push('BOARD_ROOT_EXTRA_FOLDERS += ' + extraFolders.join(' '));
       lines.push('');
     }
 
@@ -323,7 +323,7 @@
       lines.push('');
     }
 
-    const platformVer = os.osString || props['ro.build.version.release'] || (cls.era === 'MODERN' ? '16.1.0' : '9.0.0');
+    const platformVer = os.osString || props['ro.build.version.release'] || props['ro.bootimage.build.version.release'] || (cls.era === 'MODERN' ? '16.1.0' : '9.0.0');
     const securityPatch = os.patchLevel
       ? (os.patchLevel + '-01')
       : (props['ro.build.version.security_patch'] || '2099-12-31');
@@ -343,12 +343,20 @@
     lines.push('TARGET_RECOVERY_PIXEL_FORMAT := RGBX_8888');
     lines.push('TW_INCLUDE_NTFS_3G := true');
     lines.push('TW_INCLUDE_CRYPTO := true');
-    if (cls.era === 'MODERN' || cls.effectiveOsMajor >= 8) {
+    const enc = fstab.encryption || { mode: 'NONE', hasMetadataEncryption: false, hasWrappedKey: false };
+    if (enc.mode === 'FBE_V1' || enc.mode === 'FBE_V2' || (enc.mode === 'NONE' && (cls.era === 'MODERN' || cls.effectiveOsMajor >= 8))) {
       lines.push('TW_INCLUDE_CRYPTO_FBE := true');
     }
-    if (cls.era === 'MODERN') {
+    if (enc.hasMetadataEncryption || (enc.mode === 'NONE' && cls.era === 'MODERN')) {
       lines.push('TW_INCLUDE_FBE_METADATA_DECRYPT := true');
+    }
+    if (enc.mode === 'FBE_V2' || (enc.mode === 'NONE' && cls.era === 'MODERN')) {
       lines.push('TW_USE_FSCRYPT_POLICY := 2');
+    }
+    if (enc.hasWrappedKey) {
+      lines.push('TW_CRYPTO_USE_SYSTEM_VOLD := true');
+    }
+    if (cls.era === 'MODERN') {
       lines.push('TW_INCLUDE_FASTBOOTD := true');
       lines.push('TW_INCLUDE_REPACKTOOLS := true');
       lines.push('TW_INCLUDE_RESETPROP := true');
@@ -365,112 +373,13 @@
   }
 
   function buildRecoveryFstab(parsed, cls) {
-    const prefix = detectBlockPrefix(parsed);
-    const slotFlag = cls.isAB ? ',slotselect' : '';
-    const lines = [];
-
-    if (cls.isDynamic) {
-      lines.push('system          /system         ext4    ro,barrier=1,discard                    wait' + slotFlag + ',avb=vbmeta_system,logical,first_stage_mount');
-      lines.push('system          /system         erofs   ro                                      wait' + slotFlag + ',avb=vbmeta_system,logical,first_stage_mount');
-      lines.push('system_ext      /system_ext     ext4    ro,barrier=1,discard                    wait' + slotFlag + ',avb=vbmeta_system,logical,first_stage_mount');
-      lines.push('system_ext      /system_ext     erofs   ro                                      wait' + slotFlag + ',avb=vbmeta_system,logical,first_stage_mount');
-      lines.push('product         /product        ext4    ro,barrier=1,discard                    wait' + slotFlag + ',avb=vbmeta_system,logical,first_stage_mount');
-      lines.push('product         /product        erofs   ro                                      wait' + slotFlag + ',avb=vbmeta_system,logical,first_stage_mount');
-      lines.push('vendor          /vendor         ext4    ro,barrier=1,discard                    wait' + slotFlag + ',avb=vbmeta_vendor,logical,first_stage_mount');
-      lines.push('vendor          /vendor         erofs   ro                                      wait' + slotFlag + ',avb=vbmeta_vendor,logical,first_stage_mount');
-      lines.push('odm             /odm            ext4    ro,barrier=1,discard                    wait' + slotFlag + ',avb=vbmeta_vendor,logical,first_stage_mount');
-      lines.push(prefix + '/metadata   /metadata   ext4    noatime,nosuid,nodev,discard            wait,check,formattable,first_stage_mount');
-      lines.push(prefix + '/userdata   /data       f2fs    noatime,nosuid,nodev,discard,inlinecrypt wait,check,formattable,quota,fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized,metadata_encryption=aes-256-xts,keydirectory=/metadata/vold/metadata_encryption');
-      lines.push(prefix + '/userdata   /data       ext4    noatime,nosuid,nodev,barrier=1          wait,check,formattable,quota,fileencryption=aes-256-xts:aes-256-cts:v2,metadata_encryption=aes-256-xts,keydirectory=/metadata/vold/metadata_encryption');
-      lines.push(prefix + '/misc       /misc       emmc    defaults                                defaults');
-    } else if (cls.tier === 'LEGACY_SAR') {
-      lines.push(prefix + '/system     /system_root ext4   ro                                      wait' + slotFlag);
-      lines.push(prefix + '/vendor     /vendor     ext4    ro                                      wait' + slotFlag);
-      lines.push(prefix + '/userdata   /data       ext4    noatime,nosuid,nodev,barrier=1          wait,check,formattable,fileencryption=ice,quota');
-      lines.push(prefix + '/cache      /cache      ext4    noatime,nosuid,nodev,barrier=1          wait,check,formattable');
-      lines.push(prefix + '/boot       /boot       emmc    defaults                                defaults' + slotFlag);
-      lines.push(prefix + '/recovery   /recovery   emmc    defaults                                defaults');
-      lines.push(prefix + '/misc       /misc       emmc    defaults                                defaults');
-    } else {
-      lines.push(prefix + '/system     /system     ext4    ro,barrier=1                            wait');
-      lines.push(prefix + '/vendor     /vendor     ext4    ro,barrier=1                            wait');
-      lines.push(prefix + '/userdata   /data       ext4    noatime,nosuid,nodev,barrier=1          wait,check,encryptable=footer');
-      lines.push(prefix + '/cache      /cache      ext4    noatime,nosuid,nodev,barrier=1          wait,check');
-      lines.push(prefix + '/boot       /boot       emmc    defaults                                defaults');
-      lines.push(prefix + '/recovery   /recovery   emmc    defaults                                defaults');
-      lines.push(prefix + '/misc       /misc       emmc    defaults                                defaults');
-    }
-
-    if (parsed.ramdisk && parsed.ramdisk.fstabs && parsed.ramdisk.fstabs.length > 0) {
-      const extracted = parsed.ramdisk.fstabs[0];
-      const extractedLines = extracted.content
-        .split(/\r?\n/)
-        .map(function (l) { return l.trim(); })
-        .filter(function (l) { return l && l.charAt(0) !== '#'; });
-      if (extractedLines.length > 0) {
-        lines.push('');
-        lines.push('# Extracted ramdisk fstab entries (' + extracted.path + ')');
-        for (let i = 0; i < extractedLines.length; i += 1) {
-          lines.push('# ' + extractedLines[i]);
-        }
-      }
-    }
-
-    lines.push('');
-    return lines.join('\n');
+    const analysis = parsed.fstab || Fstab.analyzeFstabs(parsed);
+    return Fstab.generateRecoveryFstab(parsed, analysis, cls);
   }
 
   function buildTwrpFlags(parsed, cls) {
-    const prefix = detectBlockPrefix(parsed);
-    const slotSuffix = cls.isAB ? ';slotselect' : '';
-    const vendor = parsed.soc ? parsed.soc.vendor : 'generic';
-    const lines = [];
-
-    lines.push('/boot               emmc    ' + prefix + '/boot               flags=display="Boot";backup=1;flashimg=1' + slotSuffix);
-    if (cls.isGki || cls.isVendorBoot) {
-      lines.push('/vendor_boot        emmc    ' + prefix + '/vendor_boot        flags=display="Vendor Boot";backup=1;flashimg=1' + slotSuffix);
-      lines.push('/init_boot          emmc    ' + prefix + '/init_boot          flags=display="Init Boot";backup=1;flashimg=1' + slotSuffix);
-    }
-    if (!cls.isRecoveryAsBoot && !cls.isVendorBootRecovery) {
-      lines.push('/recovery           emmc    ' + prefix + '/recovery           flags=display="Recovery";backup=1;flashimg=1' + slotSuffix);
-    }
-    if (cls.hasRecoveryDtbo || cls.era === 'MODERN') {
-      lines.push('/dtbo               emmc    ' + prefix + '/dtbo               flags=display="DTBO";backup=1;flashimg=1' + slotSuffix);
-    }
-    if (cls.era === 'MODERN' || parsed.avb) {
-      lines.push('/vbmeta             emmc    ' + prefix + '/vbmeta             flags=display="VBMeta";backup=1;flashimg=1' + slotSuffix);
-      lines.push('/vbmeta_system      emmc    ' + prefix + '/vbmeta_system      flags=display="VBMeta System";backup=1;flashimg=1' + slotSuffix);
-    }
-
-    if (cls.era === 'LEGACY') {
-      lines.push('/system_image       emmc    ' + prefix + '/system             flags=display="System Image";backup=1;flashimg=1');
-      lines.push('/vendor_image       emmc    ' + prefix + '/vendor             flags=display="Vendor Image";backup=1;flashimg=1');
-    } else if (cls.isDynamic) {
-      lines.push('/super              emmc    ' + prefix + '/super              flags=display="Super";backup=0;flashimg=1');
-    }
-
-    lines.push('/persist            ext4    ' + prefix + '/persist            flags=display="Persist";backup=1');
-    if (vendor === 'mediatek') {
-      lines.push('/nvram              emmc    ' + prefix + '/nvram              flags=display="NVRAM";backup=1');
-      lines.push('/nvdata             ext4    ' + prefix + '/nvdata             flags=display="NVDATA";backup=1');
-      lines.push('/nvcfg              ext4    ' + prefix + '/nvcfg              flags=display="NVCFG";backup=1');
-      lines.push('/protect_f          ext4    ' + prefix + '/protect1           flags=display="Protect F";backup=1');
-      lines.push('/protect_s          ext4    ' + prefix + '/protect2           flags=display="Protect S";backup=1');
-    } else if (vendor === 'exynos') {
-      lines.push('/efs                ext4    ' + prefix + '/efs                flags=display="EFS";backup=1');
-      lines.push('/sec_efs            ext4    ' + prefix + '/sec_efs            flags=display="Sec EFS";backup=1');
-    } else {
-      lines.push('/efs1               emmc    ' + prefix + '/modemst1           flags=display="EFS";backup=1');
-      lines.push('/efs2               emmc    ' + prefix + '/modemst2           flags=display="EFS2";backup=1;subpartitionof=/efs1');
-      lines.push('/efsc               emmc    ' + prefix + '/fsc                flags=display="EFSC";backup=1;subpartitionof=/efs1');
-      lines.push('/efsg               emmc    ' + prefix + '/fsg                flags=display="EFSG";backup=1;subpartitionof=/efs1');
-    }
-
-    lines.push('');
-    lines.push('/external_sd        vfat    /dev/block/mmcblk1p1    /dev/block/mmcblk1  flags=display="MicroSD Card";storage;wipeingui;removable');
-    lines.push('/usb_otg            auto    /dev/block/sdg1         /dev/block/sdg      flags=display="USB OTG";storage;wipeingui;removable');
-    lines.push('');
-    return lines.join('\n');
+    const analysis = parsed.fstab || Fstab.analyzeFstabs(parsed);
+    return Fstab.generateTwrpFlags(parsed, analysis, cls);
   }
 
   function buildVendorSetupSh(productName) {

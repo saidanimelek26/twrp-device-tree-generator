@@ -2,6 +2,7 @@
   'use strict';
 
   const B = global.TWRPForge.Binary;
+  const Fstab = global.TWRPForge.Fstab;
 
   const VENDOR_RAMDISK_TYPES = {
     0: 'NONE',
@@ -456,7 +457,7 @@
 
       if (
         ent.size > 0 && ent.size < 256 * 1024 &&
-        (/(^|\/)(recovery|twrp)\.fstab$/i.test(p) || /(^|\/)fstab\.[a-zA-Z0-9._-]+$/i.test(p))
+        (/(^|\/)(recovery|twrp)\.(fstab|flags)$/i.test(p) || /(^|\/)fstab\.[a-zA-Z0-9._-]+$/i.test(p))
       ) {
         result.fstabs.push({
           path: p,
@@ -520,8 +521,20 @@
     const bcMap = parsed.bootconfigParams || {};
     const signals = [];
 
-    const propRelease = parseInt(props['ro.build.version.release'] || '0', 10) || 0;
-    const propSdk = parseInt(props['ro.build.version.sdk'] || '0', 10) || 0;
+    const propRelease = parseInt(
+      props['ro.build.version.release'] ||
+      props['ro.bootimage.build.version.release'] ||
+      props['ro.vendor.build.version.release'] ||
+      '0',
+      10
+    ) || 0;
+    const propSdk = parseInt(
+      props['ro.build.version.sdk'] ||
+      props['ro.bootimage.build.version.sdk'] ||
+      props['ro.vendor.build.version.sdk'] ||
+      '0',
+      10
+    ) || 0;
     let effectiveOsMajor = os.major || propRelease || 0;
     if (!effectiveOsMajor && propSdk >= 21) {
       const sdkMap = {
@@ -531,6 +544,7 @@
       effectiveOsMajor = sdkMap[propSdk] || (propSdk >= 35 ? 15 : 0);
     }
 
+    const fstab = parsed.fstab || { origin: 'SYNTHESIZED', hasLogical: false, hasSlotSelect: false, hasRecoveryPartition: false, entries: [], sourceFiles: [] };
     const isVendorBoot = header.magic === 'VNDRBOOT';
     const hasRecoveryFragment = (header.vendorRamdiskTable || []).some(function (e) {
       return e.type === 2;
@@ -546,18 +560,21 @@
     const propDynamic = props['ro.boot.dynamic_partitions'] === 'true' || props['ro.boot.dynamic_partitions_retrofit'] === 'true';
     const propAb = props['ro.build.ab_update'] === 'true';
     const propSar = props['ro.build.system_root_image'] === 'true';
-    const cmdSlot = Boolean(cmdMap['androidboot.slot_suffix'] || bcMap['androidboot.slot_suffix'] || cmdMap['skip_initramfs']);
-    const fstabHasLogical = parsed.ramdisk.fstabs.some(function (f) {
-      return /\blogical\b/i.test(f.content);
-    });
-    const fstabHasSlotSelect = parsed.ramdisk.fstabs.some(function (f) {
-      return /\bslotselect\b/i.test(f.content);
-    });
+    const cmdSlot = Boolean(cmdMap['androidboot.slot_suffix'] || bcMap['androidboot.slot_suffix']);
+    const fstabHasLogical = Boolean(fstab.hasLogical);
+    const fstabHasSlotSelect = Boolean(fstab.hasSlotSelect);
+    const fstabProvesAOnly = fstab.origin === 'RAMDISK' && fstab.hasRecoveryPartition && !fstabHasSlotSelect && !propAb;
 
     const isGki = isVendorBoot || header.headerVersion >= 3 || Boolean(gkiBannerMatch);
     const isDynamic = isGki || header.headerVersion >= 2 || effectiveOsMajor >= 10 || propDynamic || fstabHasLogical || parsed.ramdisk.hasFirstStage;
     const isSystemAsRoot = isDynamic || effectiveOsMajor >= 9 || propSar || Boolean(cmdMap['skip_initramfs']) || header.headerVersion === 1;
-    const isAB = propAb || cmdSlot || fstabHasSlotSelect || (isVendorBoot && header.headerVersion >= 4) || (header.headerVersion >= 3 && !parsed.imageRole.startsWith('recovery'));
+    const isAB = !fstabProvesAOnly && (
+      propAb ||
+      cmdSlot ||
+      fstabHasSlotSelect ||
+      (isVendorBoot && header.headerVersion >= 4) ||
+      (header.headerVersion >= 3 && !parsed.imageRole.startsWith('recovery'))
+    );
     const hasRecoveryDtbo = header.recoveryDtboSize > 0;
 
     let era = 'LEGACY';
@@ -658,6 +675,13 @@
         impact: 'MODERN'
       });
     }
+    signals.push({
+      key: 'FSTAB_PROVENANCE',
+      value: fstab.origin === 'SYNTHESIZED'
+        ? 'Synthesized (no ramdisk or DTB fstab)'
+        : (fstab.origin + ': ' + fstab.sourceFiles.join(', ') + ' (' + fstab.entries.length + ' entries)'),
+      impact: fstab.origin === 'SYNTHESIZED' ? 'LEGACY' : 'MODERN'
+    });
 
     return {
       era: era,
@@ -686,18 +710,23 @@
     const dtb0 = parsed.dtbs[0] || null;
 
     let codename = props['ro.product.device'] ||
+      props['ro.product.bootimage.device'] ||
       props['ro.product.vendor.device'] ||
       props['ro.product.system.device'] ||
+      props['ro.product.odm.device'] ||
       props['ro.build.product'] ||
       parsed.header.boardName ||
       '';
 
     let manufacturer = props['ro.product.manufacturer'] ||
+      props['ro.product.bootimage.manufacturer'] ||
       props['ro.product.vendor.manufacturer'] ||
+      props['ro.product.bootimage.brand'] ||
       props['ro.product.brand'] ||
       '';
 
     let model = props['ro.product.model'] ||
+      props['ro.product.bootimage.model'] ||
       props['ro.product.vendor.model'] ||
       (dtb0 && dtb0.model) ||
       '';
@@ -1026,6 +1055,7 @@
       companion: null
     };
 
+    parsed.fstab = Fstab.analyzeFstabs(parsed);
     parsed.classification = classifyAndroidGeneration(parsed);
     parsed.identity = inferDeviceIdentity(parsed, fileName);
 
@@ -1094,6 +1124,7 @@
       }
     };
 
+    merged.fstab = Fstab.analyzeFstabs(merged);
     const classSource = Object.assign({}, merged, {
       header: Object.assign({}, mergedHeader, { magic: 'VNDRBOOT' })
     });

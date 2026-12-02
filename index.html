@@ -288,6 +288,26 @@
           </div>
         </div>
 
+        <div id="fstabListBlock" class="subtable-block" hidden>
+          <div class="subtable-head fstab-head-row">
+            <span id="fstabSourceLabel" class="micro-label">EXTRACTED FSTAB PARTITIONS</span>
+            <span id="fstabEncMeta" class="mono-meta"></span>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>MOUNT POINT</th>
+                  <th>FS TYPE</th>
+                  <th>SOURCE / BLOCK DEVICE</th>
+                  <th>FS_MGR FLAGS</th>
+                </tr>
+              </thead>
+              <tbody id="fstabTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
         <div id="vendorTableBlock" class="subtable-block" hidden>
           <div class="subtable-head">
             <span class="micro-label">VENDOR RAMDISK TABLE (HEADER v4)</span>
@@ -393,6 +413,7 @@
 
   <script defer src="js/binary-utils.js"></script>
   <script defer src="js/container-unpacker.js"></script>
+  <script defer src="js/fstab-parser.js"></script>
   <script defer src="js/boot-parser.js"></script>
   <script defer src="js/twrp-generator.js"></script>
   <script defer src="js/zip-writer.js"></script>

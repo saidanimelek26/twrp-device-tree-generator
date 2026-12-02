@@ -294,6 +294,35 @@
       el('dtbListBlock').hidden = true;
     }
 
+    const fstab = parsed.fstab;
+    if (fstab && fstab.entries && fstab.entries.length > 0) {
+      el('fstabListBlock').hidden = false;
+      el('fstabSourceLabel').textContent = 'EXTRACTED ' + fstab.origin + ' FSTAB (' + fstab.sourceFiles.join(', ') + ' - ' + fstab.entries.length + ' PARTITIONS)';
+      const enc = fstab.encryption || {};
+      const encParts = [];
+      if (enc.mode && enc.mode !== 'NONE') encParts.push('CRYPTO: ' + enc.mode);
+      if (enc.hasMetadataEncryption) encParts.push('METADATA_ENC');
+      if (enc.hasInlineCrypt) encParts.push('INLINECRYPT');
+      if (fstab.logicalPartitions && fstab.logicalPartitions.length > 0) {
+        encParts.push('LOGICAL: ' + fstab.logicalPartitions.join(', '));
+      }
+      el('fstabEncMeta').textContent = encParts.join(' | ');
+
+      const previewEntries = fstab.entries.slice(0, 24);
+      el('fstabTableBody').innerHTML = previewEntries.map(function (ent) {
+        return (
+          '<tr>' +
+            '<td>' + escapeHtml(ent.mountPoint) + '</td>' +
+            '<td><span class="spec-chip">' + escapeHtml(ent.fsType) + '</span></td>' +
+            '<td>' + escapeHtml(ent.src) + '</td>' +
+            '<td>' + escapeHtml(ent.fsMgrFlags || ent.twrpFlags || 'defaults') + '</td>' +
+          '</tr>'
+        );
+      }).join('');
+    } else {
+      el('fstabListBlock').hidden = true;
+    }
+
     if (h.vendorRamdiskTable && h.vendorRamdiskTable.length > 0) {
       el('vendorTableBlock').hidden = false;
       el('vendorTableBody').innerHTML = h.vendorRamdiskTable.map(function (entry) {

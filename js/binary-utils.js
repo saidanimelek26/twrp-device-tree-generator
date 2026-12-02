@@ -737,12 +737,15 @@
     let pos = offDtStruct;
     const structEnd = offDtStruct + sizeDtStruct;
     let depth = 0;
+    const nodeStack = [];
     const rootProps = {};
     const nodeNames = [];
     const compatibles = [];
+    const fstabEntries = [];
+    let currentFstabNode = null;
     let guard = 0;
 
-    while (pos + 4 <= structEnd && guard < 20000) {
+    while (pos + 4 <= structEnd && guard < 40000) {
       guard += 1;
       const token = bView.getUint32(pos, false);
       pos += 4;
@@ -751,9 +754,35 @@
         while (nameEnd < structEnd && blob[nameEnd] !== 0) nameEnd += 1;
         const nodeName = readAscii(blob, pos, nameEnd - pos);
         if (depth <= 2 && nodeName) nodeNames.push(nodeName);
+        nodeStack.push(nodeName);
+        if (
+          nodeStack.length >= 4 &&
+          nodeStack[nodeStack.length - 2] === 'fstab' &&
+          (nodeStack[nodeStack.length - 3] === 'android' || nodeStack.indexOf('firmware') !== -1)
+        ) {
+          currentFstabNode = {
+            name: nodeName,
+            dev: '',
+            type: '',
+            mntFlags: '',
+            fsmgrFlags: '',
+            status: 'okay'
+          };
+        }
         pos = alignUp(nameEnd + 1, 4);
         depth += 1;
       } else if (token === 2) {
+        if (
+          currentFstabNode &&
+          nodeStack.length >= 4 &&
+          nodeStack[nodeStack.length - 2] === 'fstab'
+        ) {
+          if (currentFstabNode.status !== 'disabled' && (currentFstabNode.dev || currentFstabNode.type)) {
+            fstabEntries.push(currentFstabNode);
+          }
+          currentFstabNode = null;
+        }
+        nodeStack.pop();
         depth = Math.max(0, depth - 1);
       } else if (token === 3) {
         if (pos + 8 > structEnd) break;
@@ -763,6 +792,13 @@
         if (pos + propLen > structEnd) break;
         const strPos = offDtStrings + nameOff;
         const propName = strPos < totalSize ? readAscii(blob, strPos, Math.min(128, totalSize - strPos)) : '';
+        if (currentFstabNode) {
+          if (propName === 'dev') currentFstabNode.dev = readUtf8(blob, pos, propLen).trim();
+          else if (propName === 'type') currentFstabNode.type = readUtf8(blob, pos, propLen).trim();
+          else if (propName === 'mnt_flags') currentFstabNode.mntFlags = readUtf8(blob, pos, propLen).trim();
+          else if (propName === 'fsmgr_flags') currentFstabNode.fsmgrFlags = readUtf8(blob, pos, propLen).trim();
+          else if (propName === 'status') currentFstabNode.status = readUtf8(blob, pos, propLen).trim();
+        }
         if (depth === 1 && (propName === 'model' || propName === 'compatible' || propName === 'board-id' || propName === 'qcom,msm-id' || propName === 'qcom,board-id')) {
           if (propName === 'model') {
             rootProps.model = readUtf8(blob, pos, propLen).trim();
@@ -805,6 +841,7 @@
       model: rootProps.model || '',
       compatible: rootProps.compatible || [],
       allCompatibles: compatibles,
+      fstabEntries: fstabEntries,
       nodeCount: nodeNames.length,
       data: blob
     };
